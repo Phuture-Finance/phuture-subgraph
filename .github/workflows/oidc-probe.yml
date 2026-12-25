@@ -16,14 +16,14 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: STS checks
+      - name: OIDC checks
         run: |
           TOK=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)
           echo "::add-mask::$TOK"
-          for role in deploy ecr prod-ecsTaskExecutionRole; do
-            for ep in https://sts.amazonaws.com https://sts.eu-west-2.amazonaws.com; do
-              echo "--- $role @ $ep"
-              curl -sS -X POST "$ep" --data-urlencode "Action=AssumeRoleWithWebIdentity" --data-urlencode "Version=2011-06-15" --data-urlencode "WebIdentityToken=$TOK" --data-urlencode "RoleArn=arn:aws:iam::350549900615:role/$role" --data-urlencode "RoleSessionName=GraphDeploySession" | tr -d '\n' | head -c 700
-              echo
-            done
+          CLAIMS=$(python3 -c "import base64,json,sys; t=sys.argv[1]; p=t.split('.')[1]; p+='='*(-len(p)%4); print(json.dumps(json.loads(base64.urlsafe_b64decode(p)),sort_keys=True))" "$TOK")
+          echo "OIDC_CLAIMS=$CLAIMS"
+          for role in deploy; do
+            echo "--- $role @ global"
+            curl -sS -X POST "https://sts.amazonaws.com" --data-urlencode "Action=AssumeRoleWithWebIdentity" --data-urlencode "Version=2011-06-15" --data-urlencode "WebIdentityToken=$TOK" --data-urlencode "RoleArn=arn:aws:iam::350549900615:role/$role" --data-urlencode "RoleSessionName=GraphDeploySession" | tr -d '\n' | head -c 700
+            echo
           done
